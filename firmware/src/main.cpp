@@ -31,7 +31,10 @@ potentiometer mod_pot(POT_MOD_PIN);
 LittleFS_Program myfs; // to save the settings
 float color_led_blink_val = 1.0;
 bool led_blinking_flag = false;
-float led_attenuation = 0.0; 
+float led_attenuation = 0.0;
+
+// define note_group an array of integers
+int note_group[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // initialize all elements to 0
 //>>CHORD DEFINITION<<
 //for each chord, we first have the 4 notes of the chord, then decoration that might be used in specific modes
 uint8_t major[7] = {0, 4, 7, 12, 2, 5, 9};  // After the four notes of the chord (fundamental, third, fifth of seven, and octave of fifth, the next notes are the second fourth and sixth)
@@ -43,6 +46,8 @@ uint8_t maj_seventh[7] = {0, 4, 11, 7, 2, 5, 9};
 uint8_t min_seventh[7] = {0, 3, 10, 7, 1, 5, 8};
 uint8_t aug[7] = {0, 4, 8, 12, 2, 5, 9};
 uint8_t dim[7] = {0, 3, 6, 12, 2, 5, 9};
+uint8_t sus2[7] = {0, 2, 7, 12, 5, 9, 11};
+uint8_t sus4[7] = {0, 5, 7, 12, 2, 9, 11};
 uint8_t full_dim[7] = {0, 3, 6, 9, 2, 5, 12};
 uint8_t key_signature_selection = 0; // 0=C, 1=G, 2=D, 3=A, 4=E, 5=B, 6=F, 7=Bb, 8=Eb, 9=Ab, 10=Db, 11=Gb
 enum KeySig { // Enums for KeySigs
@@ -291,6 +296,12 @@ uint8_t calculate_note_chord(uint8_t voice, bool slashed, bool sharp);
 void set_chord_voice_frequency(uint8_t i, uint16_t current_note);
 void calculate_ws_array();
 void rythm_tick_function();
+
+// Map physical string index (0..11) to  groups of logical strings (6..9),
+// so three adjacent strings share the same value.
+static inline uint8_t logical_string(uint8_t physical) {
+  return (physical / 3) + 6; // i/2
+}
 
 //-->>LED HSV CALCULATION
 // function to calculate led RGB value, thank you SO
@@ -859,7 +870,8 @@ void setup() {
   load_config(current_bank_number);
   // initializing the strings
   for (int i = 0; i < 12; i++) {
-    current_harp_notes[i] = calculate_note_harp(i, slash_chord, sharp_active);
+    uint8_t logical = logical_string(i);
+    current_harp_notes[i] = calculate_note_harp(logical, slash_chord, sharp_active);
   }
   //Checking the battery 
   LBO_flag.set(digitalRead(BATT_LBO_PIN));
@@ -899,8 +911,13 @@ void handle_chords_button() {
 void handle_harp() {
   harp_sensor.update(harp_array);
   for (int i = 0; i < 12; i++) {
+    uint8_t group = logical_string(i);
     int value = harp_array[i].read_transition();
     if (value == 2) {
+      note_group[group]++;
+      if (note_group[group] > 1) {
+        return; // avoid retriggering the same note
+      }
       set_harp_voice_frequency(i, current_harp_notes[i]);
       AudioNoInterrupts();
       envelope_string_vibrato_lfo.noteOn();
@@ -915,6 +932,9 @@ void handle_harp() {
       usbMIDI.sendNoteOn(midi_base_note_transposed + current_harp_notes[i], harp_attack_velocity, 1, harp_port);
       harp_started_notes[i] = midi_base_note_transposed + current_harp_notes[i];
     } else if (value == 1) {
+      if (note_group[group] > 0) {
+        note_group[group]--;
+      }
       AudioNoInterrupts();
       string_enveloppe_array[i]->noteOff();
       string_transient_envelope_array[i]->noteOff();
@@ -944,9 +964,9 @@ void handle_chord_type(bool button_maj, bool button_min, bool button_seventh) {
   } else if (!button_maj && button_min && button_seventh) {
     current_chord = &min_seventh;
   } else if (button_maj && button_min && !button_seventh) {
-    current_chord = barry_harris_mode ? &full_dim : &dim;
+    current_chord = barry_harris_mode ? &full_dim : &maj_sixth;
   } else if (button_maj && button_min && button_seventh) {
-    current_chord = &aug;
+    current_chord = &sus4;
   }
 }
 
@@ -984,13 +1004,16 @@ void update_chord_notes() {
 void update_harp_notes() {
   if (button_pushed) {
     for (int i = 0; i < 12; i++) {
-      current_harp_notes[i] = calculate_note_harp(i, slash_chord, sharp_active);
+      uint8_t logical = logical_string(i); // pairs: 0,1->0 ; 2,3->1 ; ... ; 10,11->5
+      uint8_t new_note = calculate_note_harp(logical, slash_chord, sharp_active);
+      current_harp_notes[i] = new_note;
+
       if (change_held_strings && harp_started_notes[i] != 0) {
         usbMIDI.sendNoteOff(harp_started_notes[i], harp_release_velocity, 1, harp_port);
-        usbMIDI.sendNoteOn(midi_base_note_transposed + current_harp_notes[i], harp_attack_velocity, 1, harp_port);
-        harp_started_notes[i] = midi_base_note_transposed + current_harp_notes[i];
+        usbMIDI.sendNoteOn(midi_base_note_transposed + new_note, harp_attack_velocity, 1, harp_port);
+        harp_started_notes[i] = midi_base_note_transposed + new_note;
         if (string_enveloppe_array[i]->isSustain()) {
-          set_harp_voice_frequency(i, current_harp_notes[i]);
+          set_harp_voice_frequency(i, new_note);
         }
       }
     }
